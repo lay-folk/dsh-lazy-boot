@@ -1,0 +1,24 @@
+# 依赖与构建产物 / dependencies & build output
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# 日志 / logs
+*.log
+
+# 操作系统与编辑器 / OS & editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# 环境变量与本地配置 / env & local config
+.env
+.env.local
+*.local
+
+# 运行时产物 / runtime output
+storages/
