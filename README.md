@@ -286,7 +286,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 
 ```text
 dsh-lazy-boot/
-├── index.js      # 全部逻辑（单文件，约 730 行）
+├── index.js      # 全部逻辑（单文件，约 680 行）
 ├── package.json
 └── README.md
 ```
