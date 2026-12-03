@@ -526,7 +526,10 @@ export function apply(ctx, config = {}) {
     const thresholdBytes = thresholdKb * 1024
     const rows = []
     const skipped = []
-    // 已装包名 → entry id。entry 的 options.name 是包名（可能带版本号或子路径）。
+    // 已装包名 → entry id 列表。一个包可以有多个 entry：billion-context 同时注册了
+    // bili-native 与 bili-compaction-gate，@gavinc-cn/touchstone-dsh 同时注册了主入口与
+    // /autocommit。所以这里必须存数组——只存一个 id 的话，同一包的后一个 entry 会覆盖
+    // 前一个，那个 entry 就永远延迟不到（大包被延迟了一半，等于没延迟）。
     const byPkg = new Map()
     for (const [id, entries] of entryIds) {
       const spec = entries[0]?.options?.name
@@ -534,19 +537,31 @@ export function apply(ctx, config = {}) {
       const pkg = spec.startsWith('@')
         ? spec.split('/').slice(0, 2).join('/')
         : spec.split('/')[0]
-      byPkg.set(pkg, id)
+      if (!byPkg.has(pkg)) byPkg.set(pkg, [])
+      const bucket = byPkg.get(pkg)
+      if (!bucket.includes(id)) bucket.push(id)
     }
     for (const pkg of found) {
-      const id = byPkg.get(pkg.name)
-      if (!id) continue
+      const ids = byPkg.get(pkg.name)
+      if (!ids || !ids.length) continue
       if (pkg.bytes < thresholdBytes) {
-        skipped.push(`${id}=${(pkg.bytes / 1024).toFixed(0)}K`)
+        skipped.push(`${ids.join(',')}=${(pkg.bytes / 1024).toFixed(0)}K`)
         continue
       }
-      rows.push({ id, pkg: pkg.name, bytes: pkg.bytes, files: pkg.files })
+      for (const id of ids) {
+        rows.push({ id, pkg: pkg.name, bytes: pkg.bytes, files: pkg.files })
+      }
     }
-    rows.sort((a, b) => b.bytes - a.bytes)
-    return { rows, skipped, scanned, cached, total: found.length }
+    // 同一个 entry id 理论上可能被两个包名指向（entry 的 name 与包名不总是一一对应），
+    // 去重后再写进 patch，否则 managed 区块里会出现两条相同的 `- id:`。
+    const seen = new Set()
+    const unique = []
+    for (const row of rows.sort((a, b) => b.bytes - a.bytes)) {
+      if (seen.has(row.id)) continue
+      seen.add(row.id)
+      unique.push(row)
+    }
+    return { rows: unique, skipped, scanned, cached, total: found.length }
   }
 
   // 用户主动禁用的 entry（profile patch 里写死 disabled: true，且 home patch 没声明延迟）
@@ -664,6 +679,12 @@ export function apply(ctx, config = {}) {
     }
     if (wanted.length === 0) {
       log(`SIZE none ≥ ${thresholdKb}KB (低于阈值的: ${skipped.slice(0, 8).join(' ')}${skipped.length > 8 ? ' …' : ''})`)
+    }
+    // 没有要接管的 entry、且 patch 里本来就没有 managed 区块时，什么都不写。
+    // 否则会给一个干净的 patch 塞一个空区块，白白触发一次 file watch 与一次「改了文件」的错觉。
+    if (wanted.length === 0 && !existing.includes(MANAGED_BEGIN)) {
+      log('PATCH untouched (无可接管条目，且不存在 managed 区块)')
+      return
     }
     if (!changed) {
       log('PATCH unchanged')

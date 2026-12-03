@@ -128,6 +128,12 @@ home patch 里带 __DSH_LAZY_STAGE__ 的行  ∩  加载器里此刻确实存在
 单实例 profile 里 entry id 形如 `dsh-ops`，嵌套 include 里形如 `include:dsh-ops`。
 `pick(id)` 只比最后一段，两种布局都能命中；同名多个 entry 会全部挂载。
 
+挑选时是反过来的：先按 `entry.options.name` 归到包名，再看这个包的体积。
+**一个包可以有多个 entry** —— `billion-context` 同时注册了 `bili-native` 与
+`bili-compaction-gate`，`@gavinc-cn/touchstone-dsh` 同时注册了主入口与 `/autocommit`。
+所以包名到 entry 是**一对多**的映射，同一包的每个 entry 都会被写进区块；
+只写最后一个的话，大包就等于延迟了一半（那一半照样在启动时加载）。
+
 ### 自动维护 patch
 
 只在 `MANAGED_BEGIN` / `MANAGED_END` 两行哨兵之间写，区块外一个字节都不碰。
@@ -138,6 +144,8 @@ home patch 里带 __DSH_LAZY_STAGE__ 的行  ∩  加载器里此刻确实存在
 2. **手动声明成延迟的 id 也不重写** —— 它的 stage 由你决定，不由体积决定。
 
 内容没变就不写文件，避免无谓的 file watch 抖动。
+一个可接管条目都没有、且区块本来就不存在时，**连空区块也不写** —— 否则每次启动都会
+给一个干净的 patch 塞一段空注释并触发一次 watch。
 
 ### 卸载残留清理
 
@@ -236,7 +244,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 | `APPLIED stage=0 (v5)` | 插件已加载，尚未计时 |
 | `TRIGGER via index-inject` / `via fallback` | 哪条触发路径生效 |
 | `PLAN s<N>:<id> …` | 本轮要挂载谁、挂到第几段 |
-| `SIZE scanned= cached= total= threshold= picked=` | 体积扫描结果（`cached` 是用缓存跳过的） |
+| `SIZE scanned= cached= total= threshold= picked=` | 体积扫描结果（`cached` 是用缓存跳过的；同一包多个 entry 会各占一条 `picked`） |
 | `SIZE manual (不接管) :: …` | 够大但你手动声明过，不改它 |
 | `SKIP <id>=already-on` | 本来就已挂载 |
 | `MISSING <id> (entry 不存在 → 从名单移除，永不重试)` | 幻影 id，永久剔除 |
@@ -245,6 +253,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 | `RESIDUE none` / `RESIDUE moved <dir> …` | 残留扫描结果 |
 | `PATCH created/updated managed block` | 自动区块有变化，下次启动生效 |
 | `PATCH unchanged` | 内容一致，没写文件 |
+| `PATCH untouched (无可接管条目，且不存在 managed 区块)` | 没有可延迟的插件，也就不去创建空区块 |
 | `DONE :: <id>:ON …` | 全部结束，行尾是最终状态表 |
 
 ---
@@ -279,6 +288,9 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 - **扫描有预算**：`SCAN` 上限 4000 文件 / 96 MB / 单包 25 ms / 总计 2000 ms，
   超预算的包按已扫到的部分计体积（偏小），宁可能漏挑也不拖慢启动。
 - **符号链接包也算**：`link:` 与 pnpm 软链安装的插件正常参与扫描。
+- **包名靠 `entry.options.name` 反查**：不是每个 entry 的 moduleName 都与包名一致
+  （`windows-mcp-bridge` 的 moduleName 是 `@deepseek-ai/dsh-mcp-client`），
+  查不到包名的 entry 不会被自动接管，需要手动写进 patch。
 
 ---
 
@@ -286,7 +298,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 
 ```text
 dsh-lazy-boot/
-├── index.js      # 全部逻辑（单文件，约 680 行）
+├── index.js      # 全部逻辑（单文件，约 760 行）
 ├── package.json
 └── README.md
 ```
