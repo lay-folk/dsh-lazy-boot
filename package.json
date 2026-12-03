@@ -1,10 +1,10 @@
 {
   "name": "dsh-lazy-boot",
-  "version": "0.1.0",
+  "version": "0.5.0",
   "type": "module",
   "main": "index.js",
   "author": "lay-folk",
-  "description": "Staged boot for DSH: defer heavy and non-critical plugins away from startup, then mount them in four stages after the window is already on screen. · DSH 分阶段启动：把重型/非关键插件推迟到窗口出现之后，再分四个 stage 逐个挂载，缩短开窗等待。",
+  "description": "Size-based staged boot for DSH: plugins bigger than a threshold are kept out of startup, then mounted in four stages after the window is already on screen. · DSH 按体积分阶段启动：体积超过阈值的插件推迟到窗口出现之后，再分四个 stage 逐个挂载，缩短开窗等待。",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/lay-folk/dsh-lazy-boot.git"

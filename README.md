@@ -1,37 +1,64 @@
 # dsh-lazy-boot
 
-DSH（DeepSeek Harness）的**分阶段启动器**：把一批重型 / 非关键插件从「DSH 启动时挂载」
-推迟到「窗口已经出来之后」再分阶段挂载，从而缩短开窗等待时间。
+DSH（DeepSeek Harness）的**按体积分阶段启动器**：体积超过阈值的插件不在启动时挂载，
+而是等窗口已经出来之后，再分四个 stage 逐个补上。
 
-A **staged boot** plugin for DSH: defer heavy / non-critical plugins away from startup,
-then mount them in four stages after the window is already on screen — so the first
-paint is not blocked by plugins you do not need yet.
+A **size-based staged boot** plugin for DSH: plugins bigger than a threshold are kept out of
+startup and mounted in four stages after the window is already on screen.
 
 ```
-不加 lazy-boot           加 lazy-boot
-────────────────         ────────────────
-[ 全部插件 init ]  →     [ 核心插件 init ] → 窗口出现
-       ↓                        ↓
-   窗口出现            stage1 → stage2 → stage3 → stage4
-                              （窗口已经可用，逐个补上）
+不加 lazy-boot                 加 lazy-boot
+────────────────               ────────────────
+[ 全部插件 init ]  →           [ 轻插件 init ] → 窗口出现
+       ↓                              ↓
+   窗口出现                  stage1 → 2 → 3 → 4（窗口已经可用）
 ```
 
 ---
 
 ## 它解决什么问题 / Why
 
-DSH 启动时会把 profile 里所有插件一次性 `init()` 完毕，然后才渲染窗口。
-插件一多，`windows-mcp-bridge`（拉 MCP 子进程）、`mnemon`（建记忆索引）、
-`dsh-ops` / `superpowers-dsh` / `brooks-lint-skills` / `dsh-qa-skills` 这些**体积大、
-但启动瞬间并不需要**的插件会把开窗时间一起拖长。
+DSH 启动时会把 profile 里所有插件一次性 `init()` 完，再渲染窗口。插件一多，那些
+**体积大、启动瞬间又不需要**的插件会把开窗时间一起拖长。
 
-`dsh-lazy-boot` 把「什么时候挂载」这件事从**启动阶段**挪到**窗口出现之后**：
-`cordis.patch.yml` 里先用一个 `!!js` 表达式把这些插件声明成 `disabled`，再由
-`dsh-lazy-boot` 在合适的时机逐个把 `disabled` 翻回 `false` 并 `init()`。
+`dsh-lazy-boot` 把「什么时候挂载」从**启动阶段**挪到**窗口出现之后**：先由 home 级
+`cordis.patch.yml` 里的一条 `!!js` 表达式把它们声明成 `disabled`，再由本插件在合适的
+时机把 `disabled` 翻回 `false` 并 `init()`。
 
-**失败即是回退**：本插件不生效（没装 / 删了 home patch）时，所有 `disabled:` 表达式里的
-stage 变量都停在 `0`，插件就是「不加载」——DSH 依旧正常启动，只是那些插件不会自动起来。
-所以它本身没有「装坏了打不开」的风险面。
+**失败即是回退**：本插件不生效（没装 / 删了 home patch）时，`disabled:` 表达式里的 stage
+变量停在 `0`，那些插件就是不加载——DSH 照样正常启动，只是它们不会自动起来。
+所以它没有「装坏了打不开」的风险面。
+
+---
+
+## 怎么决定谁该延迟：按体积
+
+v5 不再维护任何硬编码名单。每次启动，插件自己扫一遍 profile 的 `node_modules`，
+把**体积 ≥ 阈值**（默认 `1024` KB）且声明了 `dsh` 字段的包挑出来，自动写进
+`cordis.patch.yml` 的一个 managed 区块里。
+
+```
+SIZE scanned=3 cached=12 threshold=1024KB picked=1 :: dsh-ops=1552K
+```
+
+被挑中的插件下一次启动就生效。**不需要手工维护清单**：装了新插件、它够大，下次启动自动纳入；
+卸载了，行自动消失。
+
+### 为什么是体积，以及它的代价
+
+体积是**粗略代理指标，不是因果指标**。我在本机 16 个插件上同时量了包体积和冷 import 耗时，
+皮尔逊相关系数 **r = 0.265** —— 弱相关，两个反例很刺眼：
+
+| 包 | 体积 | 冷 import |
+| --- | --- | --- |
+| `@tt-a1i/archify-dsh` | 19.9 MB | **2 ms** |
+| `@xmanrui/dsh-im` | 17.8 MB | **816 ms** |
+
+体积差 10%，耗时差 400 倍。所以：**体积只能挑出「大概率重」的候选，选错了也只是白等几秒，
+不会白挑一个真正轻的插件**。真实加载耗时才是好指标，但它需要额外测量（独立子进程
+`import()`），本项目按使用者要求选择了体积这条更简单的路。
+
+阈值可配（见「配置」）：插件普遍很大就把阈值调高，普遍很小就调低。
 
 ---
 
@@ -39,201 +66,219 @@ stage 变量都停在 `0`，插件就是「不加载」——DSH 依旧正常启
 
 ### 触发时机
 
-`apply()` 里注册两条触发路径，先到先跑，`started` 标志保证整轮只执行一次：
+`apply()` 注册两条触发路径，先到先跑，`started` 保证整轮只执行一次：
 
 | 触发 | 时机 | 说明 |
 | --- | --- | --- |
-| `webserver/index-inject` | 首次向 Web 页面注入 index 时（≈窗口开始加载） | 主路径 |
-| `setTimeout(…, 20000)` | 20 秒 fallback | 万一 index 注入事件没来（无 Web UI、提前退出等） |
+| `webserver/index-inject` | 首次向页面注入 index（≈窗口开始加载） | 主路径 |
+| `setTimeout(…, 20000)` | 20 秒 fallback | index 注入事件没来时兜底 |
 
-触发后再 `sleep(1500)` 让主线程先喘一口气，然后进入 `pass()`。
+触发后先 `sleep(1500)` 让主线程喘口气，再进入 `pass()`。
 
 ### 分阶段挂载
 
-`pass()` 按 `PLAN` 逐段推进：先 `await sleep(step.wait)`，把 stage 号写进全局变量，
-再把这一段里的每个 id 逐个 `mount()`。
-
 ```js
 globalThis[Symbol.for('dsh.lazy-boot.stage')] = stage
-globalThis.__DSH_LAZY_STAGE__ = stage   // patch 里的 !!js 表达式读的就是这个
+globalThis.__DSH_LAZY_STAGE__ = stage   // patch 里的 !!js 表达式读这个
 ```
 
-`disabled: !!js (globalThis.__DSH_LAZY_STAGE__ ?? 0) < N` 在 **patch 求值那一刻**读一次，
-所以只要在 `entry.init()` 之前把 `entry.options.disabled` 改成 `false`，
-再显式 `init()`，就能把这一行挂上去。
-
-### v2 与 v1 的区别（重要）
-
-v1 用的是 `ctx.hmr.reconcileProfile()` 去重放 patch。**这条路是错的**：
-
-HMR 会把热重载放进 `runExclusive` 事务里执行，而事务的 `AsyncLocalStorage`
-会一并泄漏进 `apply()` 里注册的 `setTimeout` 回调。结果是之后每一次 `runExclusive`
-都抛 `HMR transactions cannot be nested` —— 所有 stage 全部失败，插件永远挂不上，
-而且日志里看不出根因。
-
-v2 改成**直接操作 loader entry**：
+`disabled: !!js (globalThis.__DSH_LAZY_STAGE__ ?? 0) < N` 在 patch 求值那一刻读一次，
+所以只要在 `entry.init()` 之前把 `entry.options.disabled` 改成 `false` 再显式 `init()`，
+就能把这一行挂上去：
 
 ```js
 for (const entry of pick(id)) {
+  if (entry.fiber) continue
   entry.options.disabled = false   // 只改内存里的 entry.options
-  if (!entry.fiber) await entry.init()
+  await entry.init()
 }
 ```
 
-- 不写回任何文件：`cordis.patch.yml` 一个字节都没动，**下次启动依然按 stage 延迟**；
-- 不经过 HMR 事务，没有 `runExclusive` 嵌套与 `AsyncLocalStorage` 泄漏；
-- 不依赖 profile 是否有 HMR，`inject: ['hmr', 'loader']` 里的 `hmr` 仅用于拿到加载器上下文。
+- **不写回任何文件**：`cordis.patch.yml` 一个字节都没动，下次启动依然按 stage 延迟；
+- **不经过 HMR**，没有 `runExclusive` 嵌套（见下）。
+
+### 为什么绝不用 `ctx.hmr.reconcileProfile()`（v1 的死因）
+
+v1 用 HMR 去重放 patch，这条路是错的：HMR 把热重载放在 `runExclusive` 事务里，
+而事务的 `AsyncLocalStorage` 会一并泄漏进 `apply()` 里注册的 `setTimeout` 回调。
+结果是之后每次 `runExclusive` 都抛 `HMR transactions cannot be nested`
+—— 全部 stage 失败、插件永远挂不上，而且日志里看不出根因。
+
+### 名单发现
+
+不在哪一行写死名单，而是取两个集合的交集：
+
+```
+home patch 里带 __DSH_LAZY_STAGE__ 的行  ∩  加载器里此刻确实存在的 entry
+```
+
+三态判定：
+
+| 状态 | 含义 | 动作 |
+| --- | --- | --- |
+| `ON` | `entry.fiber` 已存在 | 跳过 |
+| `off` | entry 存在但没挂上 | 挂它 |
+| `MISSING` | 加载器里根本没这个 entry | **永久移除，永不重试** |
+
+`MISSING` 与 `off` 必须分开：v2 把它们混为一谈，拿一个不存在的 id 判定「还没挂上」，
+于是每次启动都白等 15 秒重试一遍。
 
 ### id 匹配
 
-单实例 profile 里 entry id 形如 `cost-meter`，嵌套 include 里形如 `include:cost-meter`。
-`pick(id)` 只比较最后一段：
+单实例 profile 里 entry id 形如 `dsh-ops`，嵌套 include 里形如 `include:dsh-ops`。
+`pick(id)` 只比最后一段，两种布局都能命中；同名多个 entry 会全部挂载。
 
-```js
-const base = own.slice(own.lastIndexOf(':') + 1)
+### 自动维护 patch
+
+只在 `MANAGED_BEGIN` / `MANAGED_END` 两行哨兵之间写，区块外一个字节都不碰。
+两条硬约束：
+
+1. **已经有手动声明的 id 绝不重复写**。同一个 `- id:` 在 patch 里出现两次时，
+   后一条会覆盖前一条（含你手写的 `config`），等于自动逻辑把人写的东西抹掉。
+2. **手动声明成延迟的 id 也不重写** —— 它的 stage 由你决定，不由体积决定。
+
+内容没变就不写文件，避免无谓的 file watch 抖动。
+
+### 卸载残留清理
+
+已卸载插件常把数据留在 `$DSH_HOME` 下（如 `decay-memory/`、`rollover/`）。
+本插件扫一眼顶层目录，找出「不像已装插件的数据目录」，**移进回收站**：
+
+```
+$DSH_HOME/storages/lazy-boot-trash/<时间戳>/
 ```
 
-所以同一个 PLAN 在扁平与嵌套两种 profile 布局下都能命中；同名多个 entry 会全部挂载。
+**不是 `rm`。** 误判的代价不对称：多留一份垃圾只是占地方，误删是数据丢失。
+要真删就去删那个目录。以下一律不动：
 
-### 容错
+- `CORE_DIRS` 里的 DSH 自身目录（`storages` / `sessions` / `profiles` / …）；
+- **profile 目录本身**（按 `realpath` 单独比对——误删 profile 等于抹掉全部配置）；
+- 名字能对上任何已装插件的目录；
+- 里面装着已装插件子目录的容器目录。
 
-- `mount()` 里任何异常都只写日志、不抛出——某个插件坏了不会带走整段启动；
-- `pass()` 跑完如果 `report()` 里还出现 `:off`（启动早期 entry 还没建好），
-  等 15 秒再来一轮完整 `pass()`；
-- 找不到 entry 记 `MOUNT <id> MISSING`，不会崩；
-- 日志写入失败被 try/catch 吞掉，日志坏了不影响挂载本身。
+`cleanResidue: false` 可改成只报告不移动。
 
 ---
 
 ## 安装 / Install
 
-本插件是一个**普通 Host 插件**（`package.json` 里没有 `dsh.bundle.patch`）：
-装包只负责把代码放进 profile 的 `node_modules`，**是否延迟、延迟到哪个 stage，
-全部由你自己写的 home 级 `cordis.patch.yml` 决定**。所以安装分两步。
+本插件是**普通 Host 插件**（`package.json` 里没有 `dsh.bundle.patch`），分两步。
 
 **第一步：装包**
 
 ```bash
-# 从 GitHub
 dsh plugin --profile desktop add github:lay-folk/dsh-lazy-boot
-
-# 或本机开发（link 模式）
+# 或本机开发
 dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 ```
 
-也可以用 DSH 目录里的 pnpm 直接装。**注意：它不能走 `plugin_manager` 的 `install_bundle`**——
-那条路径要求包声明 `dsh.bundle`，而本插件没有 bundle patch（见「目录结构」一节），
-`install_bundle` 会以 `not-bundle` 拒绝。这属于设计选择，不是缺陷。
+它不能走 `plugin_manager` 的 `install_bundle` —— 那条路径要求包声明 `dsh.bundle`，
+本插件没有 bundle patch，会以 `not-bundle` 拒绝。这是设计选择，不是缺陷。
 
-**第二步：写 home 级 patch**
-
-见下一节。**没有这一步插件不会做任何事**——它被 `insert` 进配置树之后才会开始计时。
-
----
-
-## 配置：home 级 patch / Home-level patch
-
-在 DSH home 目录建 `cordis.patch.yml`（home 层，覆盖 profile 层）：
+**第二步：把 lazy-boot 自己插进 home patch**
 
 ```yaml
-# 1) 先把 lazy-boot 自己插进来
 - insert:
     - id: lazy-boot
       name: dsh-lazy-boot
-
-# 2) 再把要延迟的插件按 stage 声明为 disabled
-- id: cost-meter
-  disabled: !!js (globalThis.__DSH_LAZY_STAGE__ ?? 0) < 1
-- id: windows-mcp-bridge
-  disabled: !!js (globalThis.__DSH_LAZY_STAGE__ ?? 0) < 2
-- id: mnemon
-  disabled: !!js (globalThis.__DSH_LAZY_STAGE__ ?? 0) < 3
-- id: dsh-ops
-  disabled: !!js (globalThis.__DSH_LAZY_STAGE__ ?? 0) < 4
-# …其余同 stage4 的插件都写 < 4
 ```
 
-数字就是 stage 号：`< N` 表示「stage 还没推进到 N 时保持 disabled」。
-stage 号只在启动过程中单调递增，`pass()` 结束后固定在 4。
+**没有这一步插件不会做任何事。** 延迟哪些插件不用你写——managed 区块会自己生成。
 
-> **patch 与 PLAN 必须对齐**：patch 决定「初始 disabled 状态」，`index.js` 里的 `PLAN`
-> 决定「什么时候翻回 false」。两边 id 不一致时，patch 里多出来的插件会一直 disabled，
-> `PLAN` 里多出来的 id 只会记一条 `MISSING`。
+---
 
-### 默认 PLAN
+## 配置 / Config
 
-| Stage | 等待 | 插件 |
+`apply(ctx, config)` 读取四个键：
+
+| 键 | 默认 | 说明 |
 | --- | --- | --- |
-| 1 | 立即（0 ms） | `cost-meter` |
-| 2 | +2500 ms | `windows-mcp-bridge` |
-| 3 | +3000 ms | `mnemon` |
-| 4 | +2000 ms | `dsh-ops`、`dsh-market`、`superpowers-dsh`、`brooks-lint-skills`、`dsh-qa-skills`、`better-dsh-session-deletetool`、`dsh-rewind-plugin`、`windows-mcp-plugin` |
+| `thresholdKb` | `1024` | 体积 ≥ 这个值才延迟。调到 `0` 等于延迟全部，调到很大等于全不延迟 |
+| `stage` | `4` | 延迟到第几个 stage 挂载 |
+| `autoPatch` | `true` | 是否自动维护 managed 区块。关掉就只按已有 patch 行挂载，不再挑选 |
+| `cleanResidue` | `true` | `false` = 只报告残留目录，不移动 |
 
-从触发算起，stage4 大约在 **9 秒**后完成（1.5 s 预备 + 2.5 + 3 + 2）。窗口在这之前早已可交互。
+在 home 层 `cordis.patch.yml` 里给 lazy-boot 那一项加 `config`：
 
-`PLAN` 是硬编码在 `index.js` 的 `PLAN` 常量里的——想换插件清单，改这里，同时改 patch。
+```yaml
+- insert:
+    - id: lazy-boot
+      name: dsh-lazy-boot
+      config:
+        thresholdKb: 2048
+```
+
+### stage 节奏
+
+| Stage | 等待 | 内容 |
+| --- | --- | --- |
+| 1 | 立即 | 最大的一批里最靠前的 |
+| 2 | +2500 ms | |
+| 3 | +3000 ms | |
+| 4 | +2000 ms | 其余（默认目标段） |
+
+从触发算起 stage4 约在 **9 秒**后完成（1.5 + 2.5 + 3 + 2）。窗口在这之前早已可交互。
 
 ---
 
 ## 日志 / Log
 
-`$DSH_HOME/storages/lazy-boot.log`（`DSH_HOME` 未设时落在 `./storages/`），每行：
+`$DSH_HOME/storages/lazy-boot.log`：
 
 ```
-[2026-12-03T01:22:11.480Z] up=12.35 stage=1 done :: cost-meter:ON windows-mcp-bridge:off …
+[2026-12-03T03:56:23.466Z] up=11.38 PLAN s4:dsh-ops
+[2026-12-03T03:56:23.471Z] up=11.38 SIZE scanned=0 cached=12 total=12 threshold=1024KB picked=1 :: dsh-ops=1552K
+[2026-12-03T03:56:25.481Z] up=13.39 DONE :: dsh-ops:ON
 ```
-
-值得关注的几条：
 
 | 行 | 含义 |
 | --- | --- |
-| `APPLIED stage=0 (v2)` | 插件被加载，尚未开始计时 |
+| `APPLIED stage=0 (v5)` | 插件已加载，尚未计时 |
 | `TRIGGER via index-inject` / `via fallback` | 哪条触发路径生效 |
-| `stage=N done :: …:ON\|off` | 该 stage 跑完的实时状态表 |
-| `MOUNT <id> MISSING` | patch / PLAN 里写了，但加载器里没有这个 entry |
-| `MOUNT <id> THROW <msg>` | 该插件 `init()` 抛错（已被吞掉，不影响其它插件） |
-| `RETRY pending :: …` | 有插件没起来，15 秒后补挂 |
-| `DONE :: …` | 全部流程结束，行尾就是最终状态表 |
-
-`$DSH_HOME` 查看最终状态：
-
-```bash
-tail -n 5 "$DSH_HOME/storages/lazy-boot.log"
-```
+| `PLAN s<N>:<id> …` | 本轮要挂载谁、挂到第几段 |
+| `SIZE scanned= cached= total= threshold= picked=` | 体积扫描结果（`cached` 是用缓存跳过的） |
+| `SIZE manual (不接管) :: …` | 够大但你手动声明过，不改它 |
+| `SKIP <id>=already-on` | 本来就已挂载 |
+| `MISSING <id> (entry 不存在 → 从名单移除，永不重试)` | 幻影 id，永久剔除 |
+| `MOUNT <id> THROW <msg>` | 该插件 `init()` 抛错（已吞掉，不影响其它） |
+| `RETRY pending …` | 还有 `off` 的，15 秒后补挂 |
+| `RESIDUE none` / `RESIDUE moved <dir> …` | 残留扫描结果 |
+| `PATCH created/updated managed block` | 自动区块有变化，下次启动生效 |
+| `PATCH unchanged` | 内容一致，没写文件 |
+| `DONE :: <id>:ON …` | 全部结束，行尾是最终状态表 |
 
 ---
 
 ## 验证 / Verify
 
-1. 重启 DSH，窗口应比原来更快出现（重型插件尚未挂载）。
-2. 等约 10 秒，插件逐个出现在工具/面板里——`windows_mcp_*` 工具在 stage2 之后可用，
-   `dsh-ops` 工具在 stage4 之后可用。
-3. 看日志最后一行 `DONE :: …`，所有 id 都是 `:ON` 即成功。
-4. 反向验证：临时删掉 home 的 `cordis.patch.yml` 重启，那些插件应该**一个都不自动加载**，
-   说明它们确实是被本方案延迟的，而不是原本就很快。
+1. 重启 DSH，窗口应比原来更快出现（重插件还没挂）。
+2. 约 10 秒后看日志最后一行 `DONE :: …`，被挑中的 id 都是 `:ON`。
+3. 看 `SIZE` 行：`picked` 的数字与 patch 区块里的条目数应一致。
+4. 反向验证：删掉 home `cordis.patch.yml` 里的 managed 区块后重启，
+   那些插件应该**一个都不自动加载** —— 说明确实是本方案在延迟，而不是它们本来就快。
 
 ---
 
 ## 卸载 / 回退
 
-**删掉 home 的 `cordis.patch.yml` 并重启 DSH 即恢复原状**——插件不生效就没有任何副作用，
-不需要卸载包本体。要彻底移除再 `dsh plugin --profile desktop remove dsh-lazy-boot`。
-
-单独想把某个插件恢复成「一开始就加载」：把它的 `disabled:` 一行删掉即可。
+**删掉 home 的 `cordis.patch.yml` 并重启即恢复原状**，不需要卸载包本体。
+想单独放行某个插件：把 managed 区块里它那两行删掉（或把它挪到区块外手动声明）。
+要彻底移除再 `dsh plugin --profile desktop remove dsh-lazy-boot`。
 
 ---
 
 ## 已知限制 / Limitations
 
-- **PLAN 硬编码**：插件清单写在 `index.js` 的 `PLAN` 常量里，没有配置文件；
-  改清单要同时改 `PLAN` 与 `cordis.patch.yml`。
-- **依赖 `entry.options.disabled` 与 `entry.init()` 是稳定接口**：本插件直接操作 loader entry，
-  跨大版本升级 DSH 后应重新验证（见「验证」一节）。
-- **stage 号是全局单值**：同一秒钟内无法让两个 stage 同时生效；需要更细粒度时只能拆更多 stage。
-- **一次只跑一轮**：`started` 标志意味着启动后再重载本插件不会重新排程，需重启 DSH。
-- **20 秒 fallback 是兜底**：没有 Web UI 的纯 CLI 场景下，延迟挂载会在 20 秒后才开始。
-- **不保证「更快」的量级**：收益取决于被延迟插件的实际 `init()` 耗时；插件本身很轻时收益接近噪声。
-  请用「验证」一节的方法在自己机器上实测，不要相信任何写死的加速数字。
+- **体积是弱相关代理，不是耗时**（r=0.265）。挑大不挑小，已按使用者选择固定下来。
+- **依赖 `entry.options.disabled` / `entry.fiber` / `entry.init()` 是稳定接口**：
+  直接操作 loader entry，跨大版本升级 DSH 后应重新验证。
+- **stage 号是全局单值**：同一时刻无法让两个 stage 同时生效。
+- **一次只跑一轮**：`started` 保证不重排，改了配置要重启 DSH。
+- **20 秒 fallback** 意味着纯 CLI（无 Web UI）场景下延迟挂载会晚 20 秒才开始。
+- **managed 区块会被覆盖**：手改区块内的行，下次启动就被重写。要手写请写在区块外。
+- **扫描有预算**：`SCAN` 上限 4000 文件 / 96 MB / 单包 25 ms / 总计 2000 ms，
+  超预算的包按已扫到的部分计体积（偏小），宁可能漏挑也不拖慢启动。
+- **符号链接包也算**：`link:` 与 pnpm 软链安装的插件正常参与扫描。
 
 ---
 
@@ -241,24 +286,21 @@ tail -n 5 "$DSH_HOME/storages/lazy-boot.log"
 
 ```text
 dsh-lazy-boot/
-├── index.js      # 全部逻辑，约 130 行：PLAN、触发、mount、日志
+├── index.js      # 全部逻辑（单文件，约 730 行）
 ├── package.json
 └── README.md
 ```
 
-只有一个文件是真的代码：`index.js`。它依赖的 loader 接口是
-`ctx.loader.entries()` → 每个 `entry` 的 `options.id` / `options.disabled` / `fiber` / `init()`。
-没有 `lib/`、没有构建步骤、没有测试文件——这个插件的正确性靠日志（见「验证」一节）而不是单元测试。
+无 `lib/`、无构建步骤、无第三方依赖，只用 `node:fs` 与 `node:path`。
 
 ---
 
 ## 兼容性 / Compatibility
 
-- 在 **DSH Desktop 0.2.x** 上开发与验证（`0.2.2-rc.5`）。
-- 纯 ESM，无第三方依赖，只用 `node:fs` 与 `node:path`。
-- 需要加载器提供 `ctx.loader.entries()` 与 `entry.options` / `entry.fiber` / `entry.init()`；
-  这些是 DSH loader 的运行时接口，跨版本可能变化。
-- `DSH_HOME` 环境变量决定日志位置；未设置时用进程当前目录。
+- 在 **DSH Desktop 0.2.x** 上开发与验证。
+- 纯 ESM，只用 `node:fs` / `node:path`。
+- 需要加载器提供 `ctx.loader.entries()` 与 `entry.options` / `entry.fiber` / `entry.init()`。
+- `DSH_HOME` 决定日志与 patch 位置；未设置时用进程当前目录。
 
 ---
 
