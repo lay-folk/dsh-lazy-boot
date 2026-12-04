@@ -137,11 +137,14 @@ home patch 里带 __DSH_LAZY_STAGE__ 的行  ∩  加载器里此刻确实存在
 ### 自动维护 patch
 
 只在 `MANAGED_BEGIN` / `MANAGED_END` 两行哨兵之间写，区块外一个字节都不碰。
-两条硬约束：
+三条硬约束：
 
 1. **已经有手动声明的 id 绝不重复写**。同一个 `- id:` 在 patch 里出现两次时，
    后一条会覆盖前一条（含你手写的 `config`），等于自动逻辑把人写的东西抹掉。
 2. **手动声明成延迟的 id 也不重写** —— 它的 stage 由你决定，不由体积决定。
+3. **禁用优先于延迟**：profile patch 里写死 `disabled: true` 的 id 一律不挂载，
+   哪怕 home 层声明了 stage。managed 区块里的 id 会自动移除；手写行只跳过、不代改
+   （避免抹掉人写的东西）。
 
 内容没变就不写文件，避免无谓的 file watch 抖动。
 一个可接管条目都没有、且区块本来就不存在时，**连空区块也不写** —— 否则每次启动都会
@@ -247,6 +250,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 | `SIZE scanned= cached= total= threshold= picked=` | 体积扫描结果（`cached` 是用缓存跳过的；同一包多个 entry 会各占一条 `picked`） |
 | `SIZE manual (不接管) :: …` | 够大但你手动声明过，不改它 |
 | `SKIP <id>=already-on` | 本来就已挂载 |
+| `SKIP <id>=user-disabled` | 你在 profile patch / 插件市场里禁用了它，跳过不挂载 |
 | `MISSING <id> (entry 不存在 → 从名单移除，永不重试)` | 幻影 id，永久剔除 |
 | `MOUNT <id> THROW <msg>` | 该插件 `init()` 抛错（已吞掉，不影响其它） |
 | `CTX inactive … → 中止本轮挂载` | profile 热重载把插件树重建了，旧 ctx 已失效；本轮安静收手，剩余插件等下次启动（不会再崩 host） |
@@ -274,6 +278,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 
 **删掉 home 的 `cordis.patch.yml` 并重启即恢复原状**，不需要卸载包本体。
 想单独放行某个插件：把 managed 区块里它那两行删掉（或把它挪到区块外手动声明）。
+在市场里禁用某个插件同样有效：挂载时会被跳过（`SKIP …=user-disabled`），managed 区块里的行下次启动自动移除。
 要彻底移除再 `dsh plugin --profile desktop remove dsh-lazy-boot`。
 
 ---

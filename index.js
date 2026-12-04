@@ -585,20 +585,22 @@ export function apply(ctx, config = {}) {
     return { rows: unique, skipped, scanned, cached, total: found.length }
   }
 
-  // 用户主动禁用的 entry（profile patch 里写死 disabled: true，且 home patch 没声明延迟）
-  function userDisabledIds(homeRows) {
+  // 用户主动禁用的 entry（profile patch 里写死 disabled: true）。
+  // 禁用优先于延迟名单：哪怕 home 层给这个 id 声明了 stage，也不挂载——
+  // 否则在市场里关掉的插件会被 stage 强行拉起来，禁用看起来无效。
+  function userDisabledIds() {
     const set = new Set()
     if (!profileDir) return set
     const profileRows = scanPatch(join(profileDir, 'cordis.patch.yml'))
     for (const [id, row] of profileRows) {
-      if (row.literalTrue && (homeRows.get(id)?.stage ?? null) === null) set.add(id)
+      if (row.literalTrue) set.add(id)
     }
     return set
   }
 
   function discover() {
     const homeRows = scanPatch(HOME_PATCH)
-    const disabled = userDisabledIds(homeRows)
+    const disabled = userDisabledIds()
     const ids = snapshotIds()
     if (!ids) return null
     const candidates = []
