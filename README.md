@@ -249,6 +249,8 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 | `SKIP <id>=already-on` | 本来就已挂载 |
 | `MISSING <id> (entry 不存在 → 从名单移除，永不重试)` | 幻影 id，永久剔除 |
 | `MOUNT <id> THROW <msg>` | 该插件 `init()` 抛错（已吞掉，不影响其它） |
+| `CTX inactive … → 中止本轮挂载` | profile 热重载把插件树重建了，旧 ctx 已失效；本轮安静收手，剩余插件等下次启动（不会再崩 host） |
+| `ABORT <msg>` | 兜底捕获到的其它异常，只进日志，不逃成 rejection |
 | `RETRY pending …` | 还有 `off` 的，15 秒后补挂 |
 | `RESIDUE none` / `RESIDUE moved <dir> …` | 残留扫描结果 |
 | `PATCH created/updated managed block` | 自动区块有变化，下次启动生效 |
@@ -285,6 +287,10 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 - **一次只跑一轮**：`started` 保证不重排，改了配置要重启 DSH。
 - **20 秒 fallback** 意味着纯 CLI（无 Web UI）场景下延迟挂载会晚 20 秒才开始。
 - **managed 区块会被覆盖**：手改区块内的行，下次启动就被重写。要手写请写在区块外。
+- **热重载窗口内不挂载**：装/卸插件、改 patch 会触发 profile 重载并重建 entry 树，
+  旧 ctx 随即失效（`inactive context`）。此时本轮 stage 直接中止、只记日志——
+  DSH host 把未处理的 rejection 当 fatal 错误（exit 1），所以绝不能让它抛出去。
+  被中止的 stage-4 插件下次启动时照常挂载。
 - **扫描有预算**：`SCAN` 上限 4000 文件 / 96 MB / 单包 25 ms / 总计 2000 ms，
   超预算的包按已扫到的部分计体积（偏小），宁可能漏挑也不拖慢启动。
 - **符号链接包也算**：`link:` 与 pnpm 软链安装的插件正常参与扫描。
@@ -298,7 +304,7 @@ dsh plugin --profile desktop add link:E:/DSH/dsh-lazy-boot
 
 ```text
 dsh-lazy-boot/
-├── index.js      # 全部逻辑（单文件，约 760 行）
+├── index.js      # 全部逻辑（单文件，约 800 行）
 ├── package.json
 └── README.md
 ```

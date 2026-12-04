@@ -481,11 +481,30 @@ export function apply(ctx, config = {}) {
     globalThis.__DSH_LAZY_STAGE__ = stage
   }
 
+  let stopped = false
+
+  // profile 重载（装/卸插件、改 patch）会把整棵 entry 树重建，旧 ctx 再访问
+  // ctx.loader 会抛 "inactive context"。这只该中止本轮挂载，绝不能变成未处理
+  // rejection —— DSH host 的 fail-loud 会把它当 fatal load failure 直接 exit(1)。
+  function loaderEntries() {
+    try {
+      return [...ctx.loader.entries()]
+    } catch (error) {
+      if (!stopped) {
+        stopped = true
+        log(`CTX inactive (${error?.message ?? error}) → 中止本轮挂载，剩余插件等下次启动`)
+      }
+      return null
+    }
+  }
+
   const mounted = (entry) => Boolean(entry?.fiber)
 
   function pick(id) {
+    const entries = loaderEntries()
+    if (!entries) return null
     const found = []
-    for (const entry of ctx.loader.entries()) {
+    for (const entry of entries) {
       const own = String(entry.options?.id ?? '')
       if (!own) continue
       if (baseId(own) === id) found.push(entry)
@@ -494,8 +513,10 @@ export function apply(ctx, config = {}) {
   }
 
   function snapshotIds() {
+    const entries = loaderEntries()
+    if (!entries) return null
     const ids = new Map()
-    for (const entry of ctx.loader.entries()) {
+    for (const entry of entries) {
       const own = String(entry.options?.id ?? '')
       if (!own) continue
       const id = baseId(own)
@@ -579,6 +600,7 @@ export function apply(ctx, config = {}) {
     const homeRows = scanPatch(HOME_PATCH)
     const disabled = userDisabledIds(homeRows)
     const ids = snapshotIds()
+    if (!ids) return null
     const candidates = []
     const dropped = []
     const skipped = []
@@ -606,6 +628,7 @@ export function apply(ctx, config = {}) {
 
   function stateOf(id) {
     const entries = pick(id)
+    if (!entries) return 'UNKNOWN'
     if (!entries.length) return 'MISSING'
     return entries.every(mounted) ? 'ON' : 'off'
   }
@@ -616,7 +639,9 @@ export function apply(ctx, config = {}) {
   }
 
   async function mountOne(row, tracker) {
+    if (stopped) return
     const entries = pick(row.id)
+    if (entries === null) return
     if (!entries.length) {
       log(`MOUNT ${row.id} MISSING (挂载时消失，从名单移除)`)
       return
@@ -636,13 +661,14 @@ export function apply(ctx, config = {}) {
   async function pass(plan) {
     const tracker = { failed: 0 }
     for (let index = 0; index < STAGE_WAITS.length; index++) {
+      if (stopped) break
       const bucket = plan.filter((row) => row.stage === index + 1)
       if (!bucket.length) continue
       const wait = STAGE_WAITS[index]
       if (wait) await sleep(wait)
       setStage(index + 1)
       for (const row of bucket) await mountOne(row, tracker)
-      log(`stage=${index + 1} done :: ${table(plan)}`)
+      if (!stopped) log(`stage=${index + 1} done :: ${table(plan)}`)
     }
     return tracker
   }
@@ -702,9 +728,19 @@ export function apply(ctx, config = {}) {
   async function run(reason) {
     if (started) return
     started = true
+    try {
+      await runInner(reason)
+    } catch (error) {
+      log(`ABORT ${error?.message ?? error}（已兜底，不让 rejection 逃出去）`)
+    }
+  }
+
+  async function runInner(reason) {
     log(`TRIGGER via ${reason} (v5)`)
     await sleep(SETTLE)
+    if (stopped) return
     const discovered = discover()
+    if (!discovered) return
     if (discovered.skipped.length) log(`SKIP ${discovered.skipped.join(' ')}`)
     if (discovered.dropped.length) {
       log(`MISSING ${discovered.dropped.join(' ')} (entry 不存在 → 从名单移除，永不重试)`)
@@ -731,10 +767,12 @@ export function apply(ctx, config = {}) {
     syncManagedBlock(discovered.ids, discovered.disabled)
 
     const tracker = await pass(plan)
+    if (stopped) return
 
     let pending = plan.filter((row) => stateOf(row.id) === 'off')
     let attempt = 0
     while (pending.length && attempt < MAX_RETRY) {
+      if (stopped) break
       attempt += 1
       log(`RETRY pending ${attempt}/${MAX_RETRY} :: ${pending.map((row) => row.id).join(' ')}`
         + ` (再等 ${RETRY_WAIT}ms)`)
@@ -750,7 +788,10 @@ export function apply(ctx, config = {}) {
 
   ctx.on('webserver/index-inject', () => void run('index-inject'))
   timer = setTimeout(() => void run('fallback'), 20000)
-  ctx.effect(() => () => clearTimeout(timer))
+  ctx.effect(() => () => {
+    stopped = true
+    clearTimeout(timer)
+  })
 
   setStage(0)
   log('APPLIED stage=0 (v5)')
